@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace EndfieldSteamBridge
@@ -12,6 +13,8 @@ namespace EndfieldSteamBridge
         private static void Check(bool ok, string message) { if (!ok) throw new Exception(message); count++; Console.WriteLine("PASS " + message); }
         private static void Throws(Action action, string message)
         { bool threw = false; try { action(); } catch (IOException) { threw = true; } catch (InvalidOperationException) { threw = true; } Check(threw, message); }
+        private static void ThrowsData(Action action, string message)
+        { bool threw = false; try { action(); } catch (InvalidDataException) { threw = true; } Check(threw, message); }
         private static int Main(string[] args)
         {
             if (args.Length == 2 && args[0] == "--export-scripts")
@@ -35,6 +38,7 @@ namespace EndfieldSteamBridge
             {
                 ChannelTests(root);
                 DetectionAutoFillTests(root);
+                ShardTests(root);
                 Check(BridgeRuntime.AcceptSteamLaunch("4732690", null, false), "accept normal Steam app identity");
                 Check(BridgeRuntime.AcceptSteamLaunch(null, "4732690", false), "accept SteamGameId when SteamAppId is missing");
                 Check(BridgeRuntime.AcceptSteamLaunch("0", "4732690", false), "accept SteamGameId when SteamAppId is zero");
@@ -97,14 +101,12 @@ namespace EndfieldSteamBridge
                     File.Copy(state.ManagedManifestBackup, manifest, true); service.Restore(state); service.FinishRestore();
                 }
                 {
-                    string steam = Path.Combine(root, "pin"), home = Path.Combine(root, "pin-data");
+                    string steam = Path.Combine(root, "buildid"), home = Path.Combine(root, "buildid-data");
                     string manifest = Path.Combine(steam, "steamapps", "appmanifest_4732690.acf");
                     Directory.CreateDirectory(Path.GetDirectoryName(manifest));
                     var service = new InstallFiles(home); var state = service.Prepare(steam, manifest, exe, metadata, 1, false); service.Commit(state);
-                    Check(File.ReadAllText(manifest).Contains(App.BuildPin), "manifest pins build id above any real build");
-                    File.WriteAllText(manifest, File.ReadAllText(manifest).Replace(App.BuildPin, "42"));
-                    service.Reassert(state);
-                    Check(File.ReadAllText(manifest).Contains(App.BuildPin), "reassert restores pinned build id");
+                    string build = KeyValues.String(KeyValues.Child(KeyValues.Parse(File.ReadAllText(manifest)), "AppState"), "buildid");
+                    Check(build == metadata.Build, "manifest uses metadata build id");
                     service.Restore(state); service.FinishRestore();
                 }
                 Console.WriteLine("ALL " + count + " CHECKS PASSED"); return 0;
@@ -115,6 +117,63 @@ namespace EndfieldSteamBridge
                 string full = Path.GetFullPath(root);
                 if (full.StartsWith(Path.GetFullPath(Path.GetTempPath()), StringComparison.OrdinalIgnoreCase) && Path.GetFileName(full).StartsWith("EndfieldBridge-tests-")) Directory.Delete(full, true);
             }
+        }
+        private static void WriteKey(BinaryWriter w, Dictionary<string, uint> keys, byte type, string key)
+        { w.Write(type); w.Write(keys[key]); }
+        private static void WriteStringValue(BinaryWriter w, Dictionary<string, uint> keys, string key, string value)
+        { WriteKey(w, keys, 1, key); w.Write(Encoding.UTF8.GetBytes(value)); w.Write((byte)0); }
+        private static void ShardTests(string root)
+        {
+            Check(KeyValues.ShardIndex(4732690) == 0x25, "v42 shard index matches MurmurHash3 finalizer");
+            string steam = Path.Combine(root, "shard-steam"), directory = Path.Combine(steam, "appcache", "appinfo");
+            Directory.CreateDirectory(directory);
+            var keyList = new List<string> { "appinfo", "config", "launch", "0", "executable", "depots", "branches", "public", "buildid", "4732691", "manifests", "gid" };
+            var keys = new Dictionary<string, uint>(); var table = new MemoryStream();
+            for (int i = 0; i < keyList.Count; i++)
+            {
+                keys[keyList[i]] = (uint)i;
+                byte[] bytes = Encoding.UTF8.GetBytes(keyList[i]); table.Write(bytes, 0, bytes.Length); table.WriteByte(0);
+            }
+            byte[] vdf;
+            using (var ms = new MemoryStream())
+            using (var w = new BinaryWriter(ms))
+            {
+                WriteKey(w, keys, 0, "appinfo");
+                WriteKey(w, keys, 0, "config"); WriteKey(w, keys, 0, "launch"); WriteKey(w, keys, 0, "0");
+                WriteStringValue(w, keys, "executable", "Endfield.exe");
+                w.Write((byte)8); w.Write((byte)8); w.Write((byte)8);
+                WriteKey(w, keys, 0, "depots");
+                WriteKey(w, keys, 0, "branches"); WriteKey(w, keys, 0, "public");
+                WriteStringValue(w, keys, "buildid", "123");
+                w.Write((byte)8); w.Write((byte)8);
+                WriteKey(w, keys, 0, "4732691"); WriteKey(w, keys, 0, "manifests"); WriteKey(w, keys, 0, "public");
+                WriteStringValue(w, keys, "gid", "987");
+                w.Write((byte)8); w.Write((byte)8); w.Write((byte)8);
+                w.Write((byte)8); w.Write((byte)8); w.Write((byte)8);
+                w.Flush(); vdf = ms.ToArray();
+            }
+            byte[] hash; using (var sha = SHA1.Create()) hash = sha.ComputeHash(vdf);
+            byte[] data = new byte[20 + vdf.Length]; Buffer.BlockCopy(hash, 0, data, 0, 20); Buffer.BlockCopy(vdf, 0, data, 20, vdf.Length);
+            string file = Path.Combine(directory, "appinfo_" + KeyValues.ShardIndex(4732690).ToString("x2") + ".vdf");
+            using (var fs = new FileStream(file, FileMode.Create, FileAccess.Write))
+            using (var w = new BinaryWriter(fs))
+            {
+                w.Write(0x0756442Au); w.Write(1u); w.Write((uint)KeyValues.ShardIndex(4732690)); w.Write(256u);
+                w.Write(1u); w.Write(80u); w.Write((uint)keyList.Count); w.Write((uint)table.Length); w.Write((uint)data.Length);
+                w.Write(0u); w.Write(0u);
+                w.Write(4732690u); w.Write(0u); w.Write((uint)data.Length); w.Write(64u); w.Write(new byte[64]);
+                w.Write(table.ToArray()); w.Write(data);
+            }
+            var metadata = KeyValues.ReadAppInfo(steam, 4732690);
+            Check(metadata.Build == "123", "v42 shard reads build id");
+            Check(metadata.Executable == "Endfield.exe", "v42 shard reads executable");
+            Check(metadata.Depots.ContainsKey("4732691") && metadata.Depots["4732691"] == "987", "v42 shard reads depot manifest");
+            Check(KeyValues.ReadAppInfo(file).Build == "123", "v42 shard path overload reads metadata");
+            using (var fs = new FileStream(file, FileMode.Open, FileAccess.ReadWrite))
+            {
+                fs.Position = fs.Length - 1; int last = fs.ReadByte(); fs.Position = fs.Length - 1; fs.WriteByte((byte)(last ^ 0xFF));
+            }
+            ThrowsData(() => KeyValues.ReadAppInfo(steam, 4732690), "v42 shard rejects mismatched binary SHA-1");
         }
         private static void ChannelTests(string root)
         {
